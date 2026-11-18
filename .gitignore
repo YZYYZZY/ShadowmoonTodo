@@ -13,8 +13,4 @@ src-tauri/.test-tmp/
 # Tauri 生成物
 src-tauri/gen/
 
-# Tauri 生成物
-src-tauri/gen/
 
-# Tauri 生成物
-src-tauri/gen/
