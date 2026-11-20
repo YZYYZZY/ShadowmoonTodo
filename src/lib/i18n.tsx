@@ -45,6 +45,19 @@ const TODO_EN: Dict = {
   "窗口操作失败：{msg}": "Window action failed: {msg}",
   "预览模式：需要桌面外壳": "Preview mode: needs the desktop shell",
   "任务": "Task",
+  "搜索": "Search",
+  "双击修改": "Double-click to edit",
+  "设到期": "Due",
+  "今天": "Today",
+  "明天": "Tomorrow",
+  "明天到期": "Due tomorrow",
+  "下周": "Next week",
+  "清除到期": "Clear due",
+  "确认删除？": "Delete?",
+  "清理已完成": "Clear done",
+  "清理了 {n} 个": "Cleared {n}",
+  "没有匹配的任务": "No matching tasks",
+  "还没有完成的任务": "Nothing done yet",
 };
 
 const EN: Dict = { ...COMMON_EN, ...TODO_EN };

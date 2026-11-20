@@ -26,6 +26,7 @@ interface Store {
 
 type Toast = { kind: "ok" | "bad"; text: string } | null;
 type View = "today" | "all" | "done";
+type Menu = { taskId: string; kind: "project" | "due" } | null;
 
 const COLORS = ["gold", "blue", "green", "red", "purple", "cyan"];
 const COLOR_CSS: Record<string, string> = {
@@ -70,6 +71,12 @@ function isOverdue(ms: number): boolean {
   return ms < todayStart;
 }
 
+/// 当天 0 点 + n 天，用于「今天 / 明天」这类快捷到期
+function dayStart(offset = 0): number {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime();
+}
+
 export default function App() {
   const { t, td } = useI18n();
   const demo = !isShell();
@@ -77,11 +84,17 @@ export default function App() {
   const [store, setStore] = useState<Store>(() => (demo ? DEMO_STORE : { tasks: [], projects: [] }));
   const [view, setView] = useState<View>("today");
   const [input, setInput] = useState("");
+  const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState<string>("");
   const [addingProject, setAddingProject] = useState(false);
   const [projectName, setProjectName] = useState("");
+  const [confirmDel, setConfirmDel] = useState<string>("");
+  const [editingId, setEditingId] = useState<string>("");
+  const [editingTitle, setEditingTitle] = useState("");
+  const [menu, setMenu] = useState<Menu>(null);
   const [toast, setToast] = useState<Toast>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const editRef = useRef<HTMLInputElement>(null);
 
   const notify = useCallback((kind: "ok" | "bad", text: string) => setToast({ kind, text }), []);
 
@@ -99,119 +112,198 @@ export default function App() {
       .catch((e) => notify("bad", td(String(e))));
   }, [demo, notify, td]);
 
+  /// demo 模式下本地改，真实模式落盘后重读（后端是唯一真相）
+  const mutate = useCallback(
+    async (local: (s: Store) => Store, remote: () => Promise<void>) => {
+      if (demo) {
+        setStore(local);
+        return;
+      }
+      try {
+        await remote();
+        setStore(await invoke<Store>("store_load"));
+      } catch (e) {
+        notify("bad", td(String(e)));
+      }
+    },
+    [demo, notify, td]
+  );
+
   /* ---------- 增删改 ---------- */
   const addTask = useCallback(async () => {
     const title = input.trim();
     if (!title) return;
-    if (demo) {
-      setStore((s) => ({
+    setInput("");
+    await mutate(
+      (s) => ({
         ...s,
         tasks: [
           ...s.tasks,
           { id: `t${Date.now()}`, title, done: false, project: projectFilter, createdAt: Date.now(), dueAt: 0 },
         ],
-      }));
-      setInput("");
-      return;
-    }
-    try {
-      await invoke("task_add", { title, project: projectFilter });
-      setStore(await invoke<Store>("store_load"));
-      setInput("");
-      inputRef.current?.focus();
-    } catch (e) {
-      notify("bad", td(String(e)));
-    }
-  }, [demo, input, notify, projectFilter, td]);
+      }),
+      async () => {
+        await invoke("task_add", { title, project: projectFilter });
+      }
+    );
+    inputRef.current?.focus();
+  }, [input, mutate, projectFilter]);
 
   const toggleTask = useCallback(
     async (id: string, done: boolean) => {
-      if (demo) {
-        setStore((s) => ({
-          ...s,
-          tasks: s.tasks.map((t) => (t.id === id ? { ...t, done } : t)),
-        }));
-        return;
-      }
-      try {
-        await invoke("task_toggle", { id, done });
-        setStore(await invoke<Store>("store_load"));
-      } catch (e) {
-        notify("bad", td(String(e)));
-      }
+      await mutate(
+        (s) => ({ ...s, tasks: s.tasks.map((t) => (t.id === id ? { ...t, done } : t)) }),
+        async () => {
+          await invoke("task_toggle", { id, done });
+        }
+      );
     },
-    [demo, notify, td]
+    [mutate]
   );
 
   const removeTask = useCallback(
     async (id: string) => {
-      if (demo) {
-        setStore((s) => ({ ...s, tasks: s.tasks.filter((t) => t.id !== id) }));
-        return;
-      }
-      try {
-        await invoke("task_remove", { id });
-        setStore(await invoke<Store>("store_load"));
-      } catch (e) {
-        notify("bad", td(String(e)));
-      }
+      await mutate(
+        (s) => ({ ...s, tasks: s.tasks.filter((t) => t.id !== id) }),
+        async () => {
+          await invoke("task_remove", { id });
+        }
+      );
     },
-    [demo, notify, td]
+    [mutate]
+  );
+
+  /// 双击进入行内编辑，Enter 提交、Esc 取消
+  const beginEdit = useCallback((task: Task) => {
+    setEditingId(task.id);
+    setEditingTitle(task.title);
+  }, []);
+
+  useEffect(() => {
+    if (editingId) editRef.current?.select();
+  }, [editingId]);
+
+  const commitEdit = useCallback(async () => {
+    const id = editingId;
+    const title = editingTitle.trim();
+    setEditingId("");
+    if (!id || !title) return;
+    const before = store.tasks.find((t) => t.id === id);
+    if (before && before.title === title) return;
+    await mutate(
+      (s) => ({ ...s, tasks: s.tasks.map((t) => (t.id === id ? { ...t, title } : t)) }),
+      async () => {
+        await invoke("task_edit", { id, title });
+      }
+    );
+  }, [editingId, editingTitle, mutate, store.tasks]);
+
+  const setProject = useCallback(
+    async (id: string, project: string) => {
+      setMenu(null);
+      await mutate(
+        (s) => ({ ...s, tasks: s.tasks.map((t) => (t.id === id ? { ...t, project } : t)) }),
+        async () => {
+          await invoke("task_set_project", { id, project });
+        }
+      );
+    },
+    [mutate]
+  );
+
+  const setDue = useCallback(
+    async (id: string, dueAt: number) => {
+      setMenu(null);
+      await mutate(
+        (s) => ({ ...s, tasks: s.tasks.map((t) => (t.id === id ? { ...t, dueAt } : t)) }),
+        async () => {
+          await invoke("task_set_due", { id, dueAt });
+        }
+      );
+    },
+    [mutate]
   );
 
   const addProject = useCallback(async () => {
     const name = projectName.trim();
     if (!name) return;
-    if (demo) {
-      setStore((s) => ({
+    setProjectName("");
+    setAddingProject(false);
+    await mutate(
+      (s) => ({
         ...s,
         projects: [...s.projects, { id: `p${Date.now()}`, name, color: COLORS[s.projects.length % COLORS.length] }],
-      }));
-      setProjectName("");
-      setAddingProject(false);
-      return;
-    }
-    try {
-      await invoke("project_add", { name, color: COLORS[store.projects.length % COLORS.length] });
-      setStore(await invoke<Store>("store_load"));
-      setProjectName("");
-      setAddingProject(false);
-    } catch (e) {
-      notify("bad", td(String(e)));
-    }
-  }, [demo, notify, projectName, store.projects.length, td]);
+      }),
+      async () => {
+        await invoke("project_add", { name, color: COLORS[store.projects.length % COLORS.length] });
+      }
+    );
+  }, [mutate, projectName, store.projects.length]);
 
   const removeProject = useCallback(
     async (id: string) => {
-      if (demo) {
-        setStore((s) => ({
-          projects: s.projects.filter((p) => p.id !== id),
-          tasks: s.tasks.map((t) => (t.project === id ? { ...t, project: "" } : t)),
-        }));
+      if (confirmDel !== id) {
+        setConfirmDel(id);
+        window.setTimeout(() => setConfirmDel((v) => (v === id ? "" : v)), 3000);
         return;
       }
-      try {
-        await invoke("project_remove", { id });
-        setStore(await invoke<Store>("store_load"));
-        if (projectFilter === id) setProjectFilter("");
-      } catch (e) {
-        notify("bad", td(String(e)));
-      }
+      setConfirmDel("");
+      if (projectFilter === id) setProjectFilter("");
+      await mutate(
+        (s) => ({
+          projects: s.projects.filter((p) => p.id !== id),
+          tasks: s.tasks.map((t) => (t.project === id ? { ...t, project: "" } : t)),
+        }),
+        async () => {
+          await invoke("project_remove", { id });
+        }
+      );
     },
-    [demo, notify, projectFilter, td]
+    [confirmDel, mutate, projectFilter]
   );
 
-  /* ---------- 快捷键 ---------- */
+  /// 清掉所有已完成任务（收尾用）
+  const clearDone = useCallback(async () => {
+    const ids = store.tasks.filter((t) => t.done).map((t) => t.id);
+    if (ids.length === 0) return;
+    await mutate(
+      (s) => ({ ...s, tasks: s.tasks.filter((t) => !t.done) }),
+      async () => {
+        for (const id of ids) await invoke("task_remove", { id });
+      }
+    );
+    notify("ok", t("清理了 {n} 个", { n: ids.length }));
+  }, [mutate, notify, store.tasks, t]);
+
+  /* ---------- 快捷键与菜单关闭 ---------- */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
         inputRef.current?.focus();
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        document.getElementById("todo-search")?.focus();
+      }
+      if (e.key === "Escape") {
+        setMenu(null);
+        setConfirmDel("");
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  useEffect(() => {
+    if (!menu) return;
+    const onDown = (e: MouseEvent) => {
+      const el = e.target as HTMLElement;
+      if (!el.closest(".task-menu") && !el.closest(".tag-btn")) setMenu(null);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [menu]);
 
   /* ---------- 派生 ---------- */
   const visible = useMemo(() => {
@@ -219,8 +311,12 @@ export default function App() {
     if (projectFilter) list = list.filter((t) => t.project === projectFilter);
     if (view === "today") {
       list = list.filter((t) => !t.done && (isToday(t.dueAt) || isToday(t.createdAt)));
-      // 今日视图也含过期未完成
-      const overdue = store.tasks.filter((t) => !t.done && isOverdue(t.dueAt));
+      const overdue = store.tasks.filter(
+        (t) =>
+          !t.done &&
+          isOverdue(t.dueAt) &&
+          (!projectFilter || t.project === projectFilter)
+      );
       const set = new Set(overdue.map((o) => o.id));
       list = [...overdue, ...list.filter((t) => !set.has(t.id))];
     } else if (view === "done") {
@@ -228,13 +324,12 @@ export default function App() {
     } else {
       list = list.filter((t) => !t.done);
     }
-    // 未完成在前，按创建时间倒序
+    const q = query.trim().toLowerCase();
+    if (q) list = list.filter((t) => t.title.toLowerCase().includes(q));
     return [...list].sort((a, b) => Number(a.done) - Number(b.done) || b.createdAt - a.createdAt);
-  }, [store.tasks, view, projectFilter]);
+  }, [store.tasks, view, projectFilter, query]);
 
-  const openCount = store.tasks.filter((t) => !t.done).length;
   const doneCount = store.tasks.filter((t) => t.done).length;
-
   const projectOf = (id: string) => store.projects.find((p) => p.id === id);
 
   const winAction = useCallback(
@@ -251,6 +346,16 @@ export default function App() {
     [notify, t, td]
   );
 
+  const dueLabel = (ms: number) => {
+    if (!ms) return "";
+    if (isOverdue(ms)) return t("过期");
+    if (isToday(ms)) return t("今天到期");
+    // 落在「明天 0 点 ~ 后天 0 点」区间就是明天
+    if (ms >= dayStart(1) && ms < dayStart(2)) return t("明天到期");
+    const d = new Date(ms);
+    return `${d.getMonth() + 1}/${d.getDate()}`;
+  };
+
   return (
     <div className="app">
       <header className="topbar">
@@ -265,7 +370,6 @@ export default function App() {
       </header>
 
       <div className="todo-body">
-        {/* 侧栏：项目 */}
         <aside className="todo-side">
           <div className="side-section">
             <button
@@ -274,7 +378,9 @@ export default function App() {
             >
               <span className="side-dot inbox" />
               <span className="grow">{t("收件箱")}</span>
-              <span className="side-count mono">{store.tasks.filter((x) => !x.project).filter((x) => !x.done).length}</span>
+              <span className="side-count mono">
+                {store.tasks.filter((x) => !x.project && !x.done).length}
+              </span>
             </button>
             {store.projects.map((p) => (
               <div key={p.id} className="side-item-wrap">
@@ -288,8 +394,12 @@ export default function App() {
                     {store.tasks.filter((x) => x.project === p.id && !x.done).length}
                   </span>
                 </button>
-                <button className="side-del" aria-label={t("删除项目")} onClick={() => void removeProject(p.id)}>
-                  <TrashIcon />
+                <button
+                  className={`side-del${confirmDel === p.id ? " confirm" : ""}`}
+                  aria-label={confirmDel === p.id ? t("确认删除？") : t("删除项目")}
+                  onClick={() => void removeProject(p.id)}
+                >
+                  {confirmDel === p.id ? <b>?</b> : <TrashIcon />}
                 </button>
               </div>
             ))}
@@ -319,17 +429,26 @@ export default function App() {
           </div>
         </aside>
 
-        {/* 主区 */}
         <main className="todo-main">
-          <nav className="todo-tabs">
-            {(["today", "all", "done"] as View[]).map((v) => (
-              <button key={v} className={`tab${view === v ? " on" : ""}`} onClick={() => setView(v)}>
-                {v === "today" ? t("今日") : v === "all" ? t("全部") : t("已完成")}
-                {v === "done" && <span className="tab-count mono">{doneCount}</span>}
-                {v === "today" && <span className="tab-count mono">{visible.length}</span>}
-              </button>
-            ))}
-          </nav>
+          <div className="main-head">
+            <nav className="todo-tabs">
+              {(["today", "all", "done"] as View[]).map((v) => (
+                <button key={v} className={`tab${view === v ? " on" : ""}`} onClick={() => setView(v)}>
+                  {v === "today" ? t("今日") : v === "all" ? t("全部") : t("已完成")}
+                  {(v === "done" || v === "today") && (
+                    <span className="tab-count mono">{v === "done" ? doneCount : visible.length}</span>
+                  )}
+                </button>
+              ))}
+            </nav>
+            <input
+              id="todo-search"
+              className="search"
+              value={query}
+              placeholder={t("搜索")}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
 
           <div className="capture">
             <input
@@ -351,7 +470,13 @@ export default function App() {
           <div className="task-list">
             {visible.length === 0 && (
               <div className="empty">
-                {view === "today" ? t("今天没有任务，休息一下") : t("没有任务")}
+                {query.trim()
+                  ? t("没有匹配的任务")
+                  : view === "today"
+                    ? t("今天没有任务，休息一下")
+                    : view === "done"
+                      ? t("还没有完成的任务")
+                      : t("没有任务")}
               </div>
             )}
             {visible.map((task) => {
@@ -364,19 +489,78 @@ export default function App() {
                     aria-label={task.done ? t("取消完成") : t("标记完成")}
                     onClick={() => void toggleTask(task.id, !task.done)}
                   >
-                    {task.done && <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round"><path d="M4 12l5 5L20 6" /></svg>}
+                    {task.done && (
+                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round">
+                        <path d="M4 12l5 5L20 6" />
+                      </svg>
+                    )}
                   </button>
-                  <span className="task-title">{task.title}</span>
-                  {proj && (
-                    <span className="task-proj" style={{ color: COLOR_CSS[proj.color] }}>
-                      {proj.name}
+
+                  {editingId === task.id ? (
+                    <input
+                      ref={editRef}
+                      className="task-edit"
+                      value={editingTitle}
+                      onChange={(e) => setEditingTitle(e.target.value)}
+                      onBlur={() => void commitEdit()}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void commitEdit();
+                        if (e.key === "Escape") setEditingId("");
+                      }}
+                    />
+                  ) : (
+                    <span
+                      className="task-title"
+                      title={t("双击修改")}
+                      onDoubleClick={() => beginEdit(task)}
+                    >
+                      {task.title}
                     </span>
                   )}
-                  {task.dueAt > 0 && (
-                    <span className={`task-due${overdue ? " overdue" : ""}`}>
-                      {overdue ? t("过期") : isToday(task.dueAt) ? t("今天到期") : new Date(task.dueAt).toLocaleDateString()}
-                    </span>
-                  )}
+
+                  <div className="tag-wrap">
+                    <button
+                      className={`tag-btn proj${proj ? "" : " muted"}`}
+                      style={proj ? { color: COLOR_CSS[proj.color] } : undefined}
+                      onClick={() => setMenu(menu?.taskId === task.id && menu.kind === "project" ? null : { taskId: task.id, kind: "project" })}
+                    >
+                      {proj ? proj.name : t("收件箱")}
+                    </button>
+                    {menu?.taskId === task.id && menu.kind === "project" && (
+                      <div className="task-menu">
+                        <button className="menu-item" onClick={() => void setProject(task.id, "")}>
+                          <span className="side-dot inbox" />
+                          {t("收件箱")}
+                        </button>
+                        {store.projects.map((p) => (
+                          <button key={p.id} className="menu-item" onClick={() => void setProject(task.id, p.id)}>
+                            <span className="side-dot" style={{ background: COLOR_CSS[p.color] }} />
+                            {p.name}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="tag-wrap">
+                    <button
+                      className={`tag-btn due${task.dueAt ? "" : " muted"}${overdue ? " overdue" : ""}`}
+                      onClick={() => setMenu(menu?.taskId === task.id && menu.kind === "due" ? null : { taskId: task.id, kind: "due" })}
+                    >
+                      {task.dueAt ? dueLabel(task.dueAt) : t("设到期")}
+                    </button>
+                    {menu?.taskId === task.id && menu.kind === "due" && (
+                      <div className="task-menu">
+                        <button className="menu-item" onClick={() => void setDue(task.id, dayStart(0))}>{t("今天")}</button>
+                        <button className="menu-item" onClick={() => void setDue(task.id, dayStart(1))}>{t("明天")}</button>
+                        <button className="menu-item" onClick={() => void setDue(task.id, dayStart(7))}>{t("下周")}</button>
+                        {task.dueAt > 0 && (
+                          <button className="menu-item danger" onClick={() => void setDue(task.id, 0)}>{t("清除到期")}</button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
                   <button className="task-del" aria-label={t("删除")} onClick={() => void removeTask(task.id)}>
                     <TrashIcon />
                   </button>
@@ -385,17 +569,20 @@ export default function App() {
             })}
           </div>
 
-          {openCount > 0 && (
-            <footer className="todo-foot mono">
+          <footer className="todo-foot">
+            <span className="mono">
               {t("已完成 {n} / {total}", { n: doneCount, total: store.tasks.length })}
-            </footer>
-          )}
+            </span>
+            {view === "done" && doneCount > 0 && (
+              <button className="link" onClick={() => void clearDone()}>
+                {t("清理已完成")}
+              </button>
+            )}
+          </footer>
         </main>
       </div>
 
-      {toast && (
-        <div className={`toast ${toast.kind}`}>{toast.text}</div>
-      )}
+      {toast && <div className={`toast ${toast.kind}`}>{toast.text}</div>}
     </div>
   );
 }
